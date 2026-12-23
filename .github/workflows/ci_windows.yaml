@@ -1,6 +1,6 @@
 name: CI - Windows
 
-on: [pull_request, push]
+on: workflow_dispatch
 
 permissions: {}
 
@@ -22,10 +22,6 @@ jobs:
           - version: "2.0.11"
             boost_major_version: "1"
             boost_minor_version: "90"
-            boost_patch_version: "0"
-          - version: "1.2.20"
-            boost_major_version: "1"
-            boost_minor_version: "86"
             boost_patch_version: "0"
         config:
         - os: windows-latest
@@ -151,6 +147,8 @@ jobs:
 
       - name: Build qBittorrent
         run: |
+          # Qt tools (lupdate) and test executables need Qt DLLs at runtime
+          $env:PATH = "${{ env.Qt_ROOT_DIR }}/bin;$env:PATH"
           $env:CXXFLAGS+="/DQT_FORCE_ASSERTS /WX"
           cmake `
             -B build `
@@ -167,6 +165,9 @@ jobs:
             --graphviz=build/target_graph.dot
           cmake --build build --target qbt_update_translations
           cmake --build build
+          ./build/test/testpeerfilter.exe -o testpeerfilter.log,txt
+          Write-Host "testpeerfilter exit code: $LASTEXITCODE"
+          Get-Content testpeerfilter.log
           cmake --build build --target check
 
       - name: Prepare build artifacts

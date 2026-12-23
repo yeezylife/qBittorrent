@@ -51,7 +51,7 @@ using namespace Net;
 
 // GeoIPManager
 
-GeoIPManager *GeoIPManager::m_instance = nullptr;
+std::atomic<GeoIPManager *> GeoIPManager::m_instance = nullptr;
 
 GeoIPManager::GeoIPManager()
 {
@@ -61,40 +61,46 @@ GeoIPManager::GeoIPManager()
 
 GeoIPManager::~GeoIPManager()
 {
+    // The BitTorrent session (and with it the network thread that calls
+    // lookup()) is freed before the GeoIPManager, so no lookup can be in
+    // flight here.
     delete m_geoIPDatabase;
 }
 
 void GeoIPManager::initInstance()
 {
-    if (!m_instance)
-        m_instance = new GeoIPManager;
+    if (!m_instance.load(std::memory_order_acquire))
+        m_instance.store(new GeoIPManager, std::memory_order_release);
 }
 
 void GeoIPManager::freeInstance()
 {
-    delete m_instance;
-    m_instance = nullptr;
+    delete m_instance.exchange(nullptr, std::memory_order_acq_rel);
 }
 
 GeoIPManager *GeoIPManager::instance()
 {
-    return m_instance;
+    return m_instance.load(std::memory_order_acquire);
 }
 
 void GeoIPManager::loadDatabase()
 {
-    delete m_geoIPDatabase;
-    m_geoIPDatabase = nullptr;
-
     const Path filepath = specialFolderLocation(SpecialFolder::Data)
             / Path(GEODB_FOLDER) / Path(GEODB_FILENAME);
 
+    // Load outside the lock, then swap: a concurrent lookup() on the
+    // network thread keeps using the old database until the new one is in.
     QString error;
-    m_geoIPDatabase = GeoIPDatabase::load(filepath, error);
-    if (m_geoIPDatabase)
+    GeoIPDatabase *database = GeoIPDatabase::load(filepath, error);
+    {
+        const std::lock_guard lock(m_databaseMutex);
+        delete m_geoIPDatabase;
+        m_geoIPDatabase = database;
+    }
+    if (database)
     {
         LogMsg(tr("IP geolocation database loaded. Type: %1. Build time: %2.")
-                                       .arg(m_geoIPDatabase->type(), m_geoIPDatabase->buildEpoch().toString()),
+                                       .arg(database->type(), database->buildEpoch().toString()),
                                        Log::INFO);
     }
     else
@@ -121,7 +127,12 @@ void GeoIPManager::manageDatabaseUpdate()
         return false;
     };
 
-    if (!m_geoIPDatabase || expired(m_geoIPDatabase->buildEpoch()))
+    bool needsUpdate = false;
+    {
+        const std::lock_guard lock(m_databaseMutex);
+        needsUpdate = !m_geoIPDatabase || expired(m_geoIPDatabase->buildEpoch());
+    }
+    if (needsUpdate)
         downloadDatabaseFile();
 }
 
@@ -136,10 +147,11 @@ void GeoIPManager::downloadDatabaseFile()
 
 QString GeoIPManager::lookup(const QHostAddress &hostAddr) const
 {
-    if (m_enabled && m_geoIPDatabase)
-        return m_geoIPDatabase->lookup(hostAddr);
+    if (!m_enabled.load(std::memory_order_acquire))
+        return {};
 
-    return {};
+    const std::lock_guard lock(m_databaseMutex);
+    return m_geoIPDatabase ? m_geoIPDatabase->lookup(hostAddr) : QString();
 }
 
 QString GeoIPManager::CountryName(const QString &countryISOCode)
@@ -409,18 +421,25 @@ QString GeoIPManager::CountryName(const QString &countryISOCode)
 void GeoIPManager::configure()
 {
     const bool enabled = Preferences::instance()->resolvePeerCountries();
-    if (m_enabled != enabled)
+    if (m_enabled.load(std::memory_order_acquire) == enabled)
+        return;
+
+    m_enabled.store(enabled, std::memory_order_release);
+    if (enabled)
     {
-        m_enabled = enabled;
-        if (m_enabled && !m_geoIPDatabase)
+        bool hasDatabase = false;
         {
+            const std::lock_guard lock(m_databaseMutex);
+            hasDatabase = m_geoIPDatabase != nullptr;
+        }
+        if (!hasDatabase)
             loadDatabase();
-        }
-        else if (!m_enabled)
-        {
-            delete m_geoIPDatabase;
-            m_geoIPDatabase = nullptr;
-        }
+    }
+    else
+    {
+        const std::lock_guard lock(m_databaseMutex);
+        delete m_geoIPDatabase;
+        m_geoIPDatabase = nullptr;
     }
 }
 
@@ -442,14 +461,29 @@ void GeoIPManager::downloadFinished(const DownloadResult &result)
 
     QString error;
     GeoIPDatabase *geoIPDatabase = GeoIPDatabase::load(data, error);
+    if (geoIPDatabase && !m_enabled.load(std::memory_order_acquire))
+    {
+        // Disabled while the download was in flight: do not install a
+        // database the next enable would treat as fresh.
+        delete geoIPDatabase;
+        return;
+    }
     if (geoIPDatabase)
     {
-        if (!m_geoIPDatabase || (geoIPDatabase->buildEpoch() > m_geoIPDatabase->buildEpoch()))
+        bool isNewer = false;
         {
-            delete m_geoIPDatabase;
-            m_geoIPDatabase = geoIPDatabase;
+            const std::lock_guard lock(m_databaseMutex);
+            isNewer = !m_geoIPDatabase || (geoIPDatabase->buildEpoch() > m_geoIPDatabase->buildEpoch());
+            if (isNewer)
+            {
+                delete m_geoIPDatabase;
+                m_geoIPDatabase = geoIPDatabase;
+            }
+        }
+        if (isNewer)
+        {
             LogMsg(tr("IP geolocation database loaded. Type: %1. Build time: %2.")
-                .arg(m_geoIPDatabase->type(), m_geoIPDatabase->buildEpoch().toString())
+                .arg(geoIPDatabase->type(), geoIPDatabase->buildEpoch().toString())
                    , Log::INFO);
             const Path targetPath = specialFolderLocation(SpecialFolder::Data) / Path(GEODB_FOLDER);
             if (!targetPath.exists())

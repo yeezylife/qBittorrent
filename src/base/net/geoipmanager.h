@@ -29,6 +29,9 @@
 
 #pragma once
 
+#include <atomic>
+#include <mutex>
+
 #include <QObject>
 
 class QHostAddress;
@@ -50,6 +53,9 @@ namespace Net
         static void freeInstance();
         static GeoIPManager *instance();
 
+        // Thread-safe: the anti-leech peer gate calls this from the
+        // libtorrent network thread while the GUI thread may be replacing
+        // the database (preference toggle, database update).
         QString lookup(const QHostAddress &hostAddr) const;
 
         static QString CountryName(const QString &countryISOCode);
@@ -66,9 +72,13 @@ namespace Net
         void manageDatabaseUpdate();
         void downloadDatabaseFile();
 
-        bool m_enabled = false;
+        std::atomic<bool> m_enabled = false;
+        // Guards m_geoIPDatabase replacement against concurrent lookup().
+        // lookup() holds it for the whole query because GeoIPDatabase keeps
+        // a lazily-filled country cache behind its const interface.
+        mutable std::mutex m_databaseMutex;
         GeoIPDatabase *m_geoIPDatabase = nullptr;
 
-        static GeoIPManager *m_instance;
+        static std::atomic<GeoIPManager *> m_instance;
     };
 }

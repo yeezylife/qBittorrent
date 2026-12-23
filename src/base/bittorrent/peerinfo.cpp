@@ -28,13 +28,18 @@
 
 #include "peerinfo.h"
 
+#include <cstdint>
+
 #include <QBitArray>
 
+#include "base/algorithm.h"
 #include "base/bittorrent/ltqbitarray.h"
 #include "base/net/geoipmanager.h"
+#include "base/settingvalue.h"
 #include "base/unicodestrings.h"
 #include "base/utils/bytearray.h"
 #include "peeraddress.h"
+#include "peer_torrent_context.hpp"
 
 using namespace BitTorrent;
 
@@ -63,7 +68,13 @@ bool PeerInfo::fromLSD() const
 QString PeerInfo::country() const
 {
     if (m_country.isEmpty())
-        m_country = Net::GeoIPManager::instance()->lookup(address().ip);
+    {
+        // The GeoIPManager is instantiated late, on the main thread and only
+        // after the session has been restored. Leave the country unset in that
+        // window (it will be retried) instead of dereferencing a null pointer.
+        if (const Net::GeoIPManager *const geoIPManager = Net::GeoIPManager::instance())
+            m_country = geoIPManager->lookup(address().ip);
+    }
     return m_country;
 }
 
@@ -115,6 +126,17 @@ bool PeerInfo::isOnParole() const
 bool PeerInfo::isSeed() const
 {
     return static_cast<bool>(m_nativeInfo.flags & lt::peer_info::seed);
+}
+
+bool PeerInfo::isShadowBanned() const
+{
+    if (!CachedSettingValue<bool>(u"BitTorrent/Session/ShadowBan"_s, false))
+        return false;
+
+    const QStringList shadowbannedIPs =
+        CachedSettingValue<QStringList>(u"State/ShadowBannedIPs"_s, QStringList(), Algorithm::sorted<QStringList>).get();
+    return AntiLeechDetail::shadowban_entries_match(
+            AntiLeechDetail::classify_peer(m_nativeInfo.ip.address()), shadowbannedIPs);
 }
 
 bool PeerInfo::optimisticUnchoke() const
